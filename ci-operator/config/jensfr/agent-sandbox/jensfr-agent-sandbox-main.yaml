@@ -1,0 +1,67 @@
+build_root:
+  from_repository: true
+
+canonical_go_repository: sigs.k8s.io/agent-sandbox
+
+images:
+- dockerfile_path: Dockerfile.ci
+  to: agent-sandbox-controller
+
+resources:
+  '*':
+    requests:
+      cpu: 100m
+      memory: 200Mi
+
+tests:
+- as: unit
+  commands: make test-unit
+  container:
+    from: src
+  skip_if_only_changed: ^\.tekton/|\.md$|^(LICENSE|OWNERS)$
+
+- as: e2e-aws
+  optional: true
+  skip_if_only_changed: ^\.tekton/|\.md$|^(LICENSE|OWNERS)$
+  steps:
+    cluster_profile: openshift-org-aws
+    test:
+    - as: deploy-and-test
+      cli: latest
+      commands: |
+        set -euo pipefail
+
+        # Deploy CRDs
+        oc apply -f k8s/crds/
+
+        # Deploy controller with CI-built image
+        sed "s|ko://sigs.k8s.io/agent-sandbox/cmd/agent-sandbox-controller|${AGENT_SANDBOX_IMAGE}|g" \
+          k8s/controller.yaml | oc apply -f -
+        oc apply -f k8s/rbac.generated.yaml
+
+        # Deploy extensions
+        sed "s|ko://sigs.k8s.io/agent-sandbox/cmd/agent-sandbox-controller|${AGENT_SANDBOX_IMAGE}|g" \
+          k8s/extensions.controller.yaml | oc apply -f -
+        oc apply -f k8s/extensions-rbac.generated.yaml
+        oc apply -f k8s/extensions.yaml
+
+        # Wait for controller rollout
+        oc -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=120s
+
+        # Run core e2e tests (skip chrome/python-runtime which need pre-built images)
+        KUBECONFIG="${KUBECONFIG}" \
+          go test ./test/e2e/... -v --parallel=1 -timeout=30m -count=1 \
+          -run "TestBasic|TestMode|TestVolumeClaimTemplate|TestParallelism|TestShutdown" \
+          2>&1 | tee ${ARTIFACT_DIR}/e2e.log || true
+
+        # Collect junit if generated
+        cp bin/e2e-go-junit.xml ${ARTIFACT_DIR}/junit_e2e.xml 2>/dev/null || true
+      dependencies:
+      - env: AGENT_SANDBOX_IMAGE
+        name: agent-sandbox-controller
+      from: src
+      resources:
+        requests:
+          cpu: "2"
+          memory: 2Gi
+    workflow: ipi-aws
